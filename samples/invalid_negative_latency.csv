@@ -1,0 +1,2 @@
+date,endpoint,p95_ms,error_rate
+2026-09-01,/v1/payments,-10,0.004
