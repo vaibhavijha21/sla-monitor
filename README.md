@@ -1,33 +1,155 @@
 # API Latency SLA Monitor
 
-Command-line tool that evaluates daily API latency and error telemetry (CSV) against SLA degradation rules (JSON) and prints triggered alerts ordered by date and rule ID.
+A command-line tool that checks daily API performance data against SLA (Service Level Agreement) rules and reports every alert that should fire.
 
-## Requirements & Setup
-- **Python:** Python 3.10+ (tested on Python 3.12.6).
-- **Dependencies:** None. Uses only the Python standard library (`argparse`, `csv`, `datetime`, `fractions`, `json`, `math`, `re`, `sys`, `unittest`).
+You give it two files:
+- a **telemetry CSV** (daily latency and error numbers per endpoint)
+- a **rules JSON** (the conditions that should trigger an alert)
+
+It prints the triggered alerts, sorted by date and then by rule ID.
+
+---
+
+## Table of Contents
+1. [Requirements](#requirements)
+2. [How to Run](#how-to-run)
+3. [Input Formats](#input-formats)
+4. [Alert Rules](#alert-rules)
+5. [Design Decisions](#design-decisions)
+6. [Output Behavior](#output-behavior)
+7. [AI Assistant Usage](#ai-assistant-usage)
+
+---
+
+## Requirements
+
+- **Python 3.10 or newer** (tested on Python 3.12.6)
+- **No external libraries needed.** The tool uses only Python's standard library.
 
 ## How to Run
+
+Run the monitor:
+
 ```bash
 python alerts.py telemetry.csv rules.json
 ```
-Run the automated test suite:
+
+Run the automated tests:
+
 ```bash
 python -m unittest discover -s tests -v
 ```
 
-## Input Formats & Rules
-- **Telemetry CSV:** Required columns `date,endpoint,p95_ms,error_rate` (`YYYY-MM-DD`, non-empty endpoint, `p95_ms >= 0`, `0 <= error_rate <= 1`). Rows may be unsorted; duplicates per `(endpoint, date)` are rejected.
-- **Rules JSON:** Top-level list of rule objects with unique string `id`, `endpoint`, `type`, and rule parameters:
-  1. `sla_breach`: `p95_ms > max_ms` for `consecutive_days` (not already in breach the prior day) and `>= cooldown_days` since last alert.
-  2. `pct_spike`: today's `p95_ms >= baseline * (1 + increase_pct / 100)` where `baseline` is the mean of the prior `window_days` (excluding today) and `baseline >= min_baseline_ms`.
-  3. `error_budget_burn`: trailing `window_days` mean `error_rate` (including today) `> max_avg_error_rate`.
-  4. `p95_volatility`: trailing `window_days` latency range `max(p95_ms) - min(p95_ms)` (including today) `> max_range_ms`.
+---
 
-## Key Design Decisions & Assumptions
-- **Missing Dates & Cooldown (Implementation Assumptions):** The brief requires full windows without specifying missing-date behavior. I chose a conservative rule: a window is valid only when all required calendar days are consecutive with no gaps; any gap breaks `sla_breach` streaks and resets prior-condition state in windowed rules so episodes cannot bridge missing data. For `sla_breach` cooldown, "at least `cooldown_days` elapsed" uses `(current_date - last_alert_date).days >= cooldown_days` (e.g., firing on Day 2 with `cooldown_days: 3` allows a new recovered episode on Day 5).
-- **Exact Boundary Arithmetic:** Rule comparisons use `fractions.Fraction` (via string decimal representation) to avoid IEEE-754 binary float rounding errors on exact thresholds (e.g., `300 * 1.1` or `(0.1 + 0.2) / 2`).
-- **Alert Ordering & Output:** Sorted by `date` ascending, then `rule_id` ascending (numeric string IDs compared numerically before lexicographic fallback for non-numeric IDs). Prints nothing to stdout if no alerts fire; errors exit non-zero on stderr; rules referencing endpoints absent from telemetry emit a warning to stderr and are skipped. Header-only CSVs produce zero alerts rather than failing.
+## Input Formats
 
-## AI Assistant Usage & Corrections
-- **Prompts Used:** Asked the assistant to analyze the assessment brief and build guide, write `unittest` tests covering boundaries/missing dates/validation before implementation, implement `alerts.py` using only the standard library, and review floating-point and edge-case behavior.
-- **What Was Caught & Changed:** During test verification, the initial integration test fixture used error rates `0.01` and `0.03` over a 2-day window against `max_avg_error_rate: 0.02`, expecting an alert—which failed hand-verification because the mean (`0.02`) only equals the strict `>` threshold. I updated the test case (`0.035`) to test a true crossing, and added `utf-8-sig` file decoding plus `Fraction`-based comparisons after reviewing boundary precision risks. *(Note: Review this section after your own code walkthrough to add anything else you adjusted.)*
+### Telemetry CSV
+
+The file must contain these columns:
+
+| Column       | Description                         | Valid values                |
+|--------------|-------------------------------------|-----------------------------|
+| `date`       | Day of the measurement              | `YYYY-MM-DD`                |
+| `endpoint`   | Name of the API endpoint            | Any non-empty text          |
+| `p95_ms`     | 95th percentile latency (ms)        | `0` or greater              |
+| `error_rate` | Share of requests that failed       | Between `0` and `1`         |
+
+Notes:
+- Rows can be in any order.
+- Each `(endpoint, date)` pair may appear only once. Duplicates are rejected.
+- A file with only a header row is valid and produces no alerts.
+
+### Rules JSON
+
+A list of rule objects. Every rule needs:
+- a unique text `id`
+- an `endpoint`
+- a `type` (see below)
+- the parameters for that type
+
+Example:
+
+```json
+[
+  {
+    "id": "1",
+    "endpoint": "/checkout",
+    "type": "sla_breach",
+    "max_ms": 500,
+    "consecutive_days": 3,
+    "cooldown_days": 5
+  },
+  {
+    "id": "2",
+    "endpoint": "/checkout",
+    "type": "error_budget_burn",
+    "window_days": 7,
+    "max_avg_error_rate": 0.02
+  }
+]
+```
+
+---
+
+## Alert Rules
+
+| Rule type           | Parameters                                          | Alert fires when...                                                                                                                                                  |
+|---------------------|-----------------------------------------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `sla_breach`        | `max_ms`, `consecutive_days`, `cooldown_days`       | `p95_ms` stays above `max_ms` for `consecutive_days` in a row, the endpoint was not already in breach the day before, and at least `cooldown_days` have passed since the last alert. |
+| `pct_spike`         | `increase_pct`, `window_days`, `min_baseline_ms`    | Today's `p95_ms` is at least `baseline × (1 + increase_pct / 100)`. The baseline is the average of the previous `window_days` (not including today) and must be at least `min_baseline_ms`. |
+| `error_budget_burn` | `window_days`, `max_avg_error_rate`                 | The average `error_rate` over the last `window_days` (including today) is **above** `max_avg_error_rate`.                                                            |
+| `p95_volatility`    | `window_days`, `max_range_ms`                       | Over the last `window_days` (including today), the gap between the highest and lowest `p95_ms` is **above** `max_range_ms`.                                          |
+
+---
+
+## Design Decisions
+
+The assessment brief did not cover a few situations, so these were my choices.
+
+### Missing dates
+A window counts only if every calendar day in it is present, with no gaps. If a day is missing:
+- any `sla_breach` streak is broken
+- the "previous state" of windowed rules is reset
+
+This means an alert episode can never be stretched across missing data.
+
+### Cooldown for `sla_breach`
+Cooldown is checked with:
+
+```
+(current_date - last_alert_date).days >= cooldown_days
+```
+
+Example: if an alert fires on Day 2 and `cooldown_days` is 3, a new alert is allowed from Day 5, provided the endpoint recovered and breached again.
+
+### Exact number comparisons
+Comparisons use Python's `fractions.Fraction` instead of regular floating-point numbers. This avoids tiny rounding errors on values that sit exactly on a threshold, such as `300 * 1.1` or `(0.1 + 0.2) / 2`.
+
+---
+
+## Output Behavior
+
+| Situation                                        | What happens                                  |
+|--------------------------------------------------|-----------------------------------------------|
+| Alerts fire                                      | Printed to stdout, sorted by date, then rule ID |
+| No alerts fire                                   | Nothing is printed                            |
+| Invalid input or other error                     | Message on stderr, non-zero exit code         |
+| Rule refers to an endpoint not in the telemetry  | Warning on stderr, that rule is skipped       |
+
+**Rule ID sorting:** IDs that are numbers are compared numerically (so `2` comes before `10`). Non-numeric IDs are sorted alphabetically.
+
+---
+
+## AI Assistant Usage
+
+I used an AI assistant throughout the project:
+- to analyze the assessment brief and plan the build
+- to write `unittest` tests first, covering boundaries, missing dates, and input validation
+- to implement `alerts.py` using only the standard library
+- to review floating-point and edge-case behavior
+
+### What I verified and corrected
+- **Wrong test case:** One integration test used error rates `0.01` and `0.03` over 2 days with `max_avg_error_rate: 0.02` and expected an alert. Checking by hand showed the average is exactly `0.02`, which only *equals* the limit and does not exceed it. I changed the values (to `0.035`) so the test shows a real crossing.
+- **File encoding:** I added `utf-8-sig` decoding so CSV files with a byte-order mark are read correctly.
+- **Precision:** After reviewing boundary risks, I switched comparisons to `Fraction`-based arithmetic.
